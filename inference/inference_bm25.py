@@ -5,6 +5,7 @@ import os
 import pickle
 import re
 import sys
+import time
 
 import pandas as pd
 import torch
@@ -213,6 +214,48 @@ def call_reasoner_batch(
     generated_ids = generated[:, prompt_len:]
     decoded = tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
     return [text.strip() for text in decoded]
+
+
+_reasoner_once = call_reasoner_batch
+_plain_sdpa = torch.nn.functional.scaled_dot_product_attention
+
+
+def _chunked_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+    """Same attention result, computed 256 tokens at a time to save memory."""
+    length, total = query.shape[-2], key.shape[-2]
+    parts = []
+    for i in range(0, length, 256):
+        j = min(i + 256, length)
+        if is_causal:
+            mask = torch.ones(j - i, total, dtype=torch.bool, device=query.device).tril(diagonal=i)
+        elif attn_mask is not None:
+            mask = attn_mask[..., i:j, :]
+        else:
+            mask = None
+        parts.append(_plain_sdpa(query[..., i:j, :], key, value, attn_mask=mask, dropout_p=dropout_p, **kwargs))
+    return torch.cat(parts, dim=-2)
+
+
+def call_reasoner_batch(system_prefixes, task_contents, **kwargs):
+    """If a batch does not fit in GPU memory, split it; a single long question uses chunked attention."""
+    try:
+        return _reasoner_once(system_prefixes, task_contents, **kwargs)
+    except torch.OutOfMemoryError:
+        pass
+    torch.cuda.empty_cache()
+    if len(task_contents) == 1:
+        print("Very long question: using chunked attention", flush=True)
+        torch.nn.functional.scaled_dot_product_attention = _chunked_sdpa
+        try:
+            return _reasoner_once(system_prefixes, task_contents, **kwargs)
+        finally:
+            torch.nn.functional.scaled_dot_product_attention = _plain_sdpa
+    half = len(task_contents) // 2
+    outputs = []
+    for part in (slice(0, half), slice(half, None)):
+        prefixes = system_prefixes if isinstance(system_prefixes, str) else system_prefixes[part]
+        outputs += call_reasoner_batch(prefixes, task_contents[part], **kwargs)
+    return outputs
 
 
 def bm25_search_batch(query_texts, all_past_doc_ids, k=2, remove_repeat_docs=True):
@@ -786,6 +829,7 @@ def run_system(
             write_csv=False,
         )
 
+        print(time.strftime("%H:%M:%S"), offset + len(batch), "/", len(data), flush=True)
         if batch_results:
             save_results_to_csv(pd.DataFrame(batch_results, columns=CSV_COLUMNS), output_file)
 
@@ -875,7 +919,7 @@ def load_reasoner_and_gate(args):
         if not model_id:
             raise ValueError("LLAMA_PATH not set.")
 
-        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        compute_dtype = torch.float16
         loaded_tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
         if loaded_tokenizer.pad_token is None:
             loaded_tokenizer.pad_token = loaded_tokenizer.eos_token
@@ -885,6 +929,7 @@ def load_reasoner_and_gate(args):
             torch_dtype=compute_dtype,
             low_cpu_mem_usage=True,
             device_map="auto",
+            max_memory={0: "5GiB", 1: "13GiB"},
         )
         loaded_model.config.pad_token_id = loaded_tokenizer.pad_token_id
 
@@ -892,7 +937,7 @@ def load_reasoner_and_gate(args):
     if not suff_base_path:
         raise ValueError("SUFF_BASE_PATH must be set.")
 
-    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    compute_dtype = torch.float16
     loaded_gate_tokenizer = AutoTokenizer.from_pretrained(
         suff_base_path,
         padding_side="left",
