@@ -6,6 +6,7 @@ time-limited two-GPU session needs:
 * GPU placement: the reader is capped per GPU so the 3B judge, which the
   official script always puts on GPU 0, still fits next to it.
 * float16: T4 only emulates bfloat16.
+* Memory safety: a reader batch that does not fit is split and retried.
 * Relocatable index: the settings pickle stores an absolute index path, which
   is wrong once the index is attached as a Kaggle input.
 * Resume: the official script appends to the CSV, so re-running it would
@@ -38,9 +39,9 @@ def parse_args():
                         help="Folder holding corpus/ and pyserini_index/ (default: bm25_search)")
     parser.add_argument("--start_index", type=int, default=0)
     parser.add_argument("--end_index", type=int, default=1000)
-    parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--reader_gpu0_gib", type=int, default=5)
-    parser.add_argument("--reader_gpu1_gib", type=int, default=12)
+    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--reader_gpu0_gib", type=int, default=6)
+    parser.add_argument("--reader_gpu1_gib", type=int, default=11)
     return parser.parse_args()
 
 
@@ -94,6 +95,36 @@ def resume_index(input_path, output_path, start, end):
     return start + len(done)
 
 
+def split_on_oom(model):
+    """Make model.generate retry a batch in halves when the GPU runs out of memory."""
+    import torch
+
+    generate = model.generate
+
+    def safe_generate(input_ids, attention_mask, **kwargs):
+        try:
+            return generate(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+        except torch.OutOfMemoryError:
+            if len(input_ids) == 1:
+                raise
+        # Outside the except block, so the failed attempt's tensors can be freed.
+        torch.cuda.empty_cache()
+        half = len(input_ids) // 2
+        print(f"[launcher] Out of memory: splitting a batch of {len(input_ids)}", flush=True)
+        parts = [
+            safe_generate(input_ids[rows], attention_mask[rows], **kwargs)
+            for rows in (slice(None, half), slice(half, None))
+        ]
+        width = max(part.shape[1] for part in parts)
+        pad = model.config.pad_token_id
+        return torch.cat([
+            torch.nn.functional.pad(part, (0, width - part.shape[1]), value=pad)
+            for part in parts
+        ])
+
+    model.generate = safe_generate
+
+
 def patch_model_loading(gpu0_gib, gpu1_gib):
     import torch
     from transformers import AutoModelForCausalLM
@@ -113,6 +144,8 @@ def patch_model_loading(gpu0_gib, gpu1_gib):
         placement = getattr(loaded, "hf_device_map", None) or {}
         if any(device in ("cpu", "disk") for device in placement.values()):
             sys.exit("Reader does not fit on the GPUs; raise --reader_gpu1_gib")
+        if kwargs.get("device_map") == "auto":
+            split_on_oom(loaded)
         return loaded
 
     AutoModelForCausalLM.from_pretrained = from_pretrained
