@@ -3,12 +3,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+from pathlib import Path
 from typing import Any
 
 from datasets import load_dataset
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from trl import SFTConfig, SFTTrainer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.eval_judge import user_prompt as build_inference_user_prompt  # noqa: E402
+from utils.prompt_template import SUFF_SYSTEM_PROMPT  # noqa: E402
 
 
 SYSTEM_PROMPT = """You are a QA/RAG sufficiency judge.
@@ -82,6 +89,16 @@ def format_example_to_text(example: dict[str, Any], tokenizer: AutoTokenizer) ->
         add_generation_prompt=False,
     )
     return {"text": text}
+
+
+def format_example_to_prompt_and_answer(example: dict[str, Any], tokenizer: AutoTokenizer) -> dict[str, str]:
+    """Render the inference-time prompt and the answer separately, so that only the answer is trained on."""
+    messages = [
+        {"role": "system", "content": SUFF_SYSTEM_PROMPT},
+        {"role": "user", "content": build_inference_user_prompt(example["question"], example["context"])},
+    ]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    return {"prompt": prompt, "completion": build_assistant_output(example) + tokenizer.eos_token}
 
 
 def build_lora_config() -> LoraConfig:
@@ -175,6 +192,11 @@ def main() -> None:
         default=3,
         help="Number of checkpoints to keep.",
     )
+    parser.add_argument(
+        "--answer-only",
+        action="store_true",
+        help="Use the inference prompt and compute the loss on the answer only, not on the prompt.",
+    )
     parser.add_argument("--fp16", action="store_true", help="Train with fp16.")
     parser.add_argument("--bf16", action="store_true", help="Train with bf16.")
     args = parser.parse_args()
@@ -209,12 +231,13 @@ def main() -> None:
     model.print_trainable_parameters()
 
     def apply_format(batch: dict[str, list[Any]]) -> dict[str, list[str]]:
-        texts: list[str] = []
+        formatted: list[dict[str, str]] = []
+        format_example = format_example_to_prompt_and_answer if args.answer_only else format_example_to_text
         batch_size = len(next(iter(batch.values())))
         for index in range(batch_size):
             example = {key: values[index] for key, values in batch.items()}
-            texts.append(format_example_to_text(example, tokenizer)["text"])
-        return {"text": texts}
+            formatted.append(format_example(example, tokenizer))
+        return {key: [item[key] for item in formatted] for key in formatted[0]}
 
     train_dataset = train_raw.map(
         apply_format,
